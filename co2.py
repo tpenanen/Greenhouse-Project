@@ -29,14 +29,19 @@ def control_co2(readings, setpoints, dt, state) -> float:
     float
         CO2 valve opening percent, from 0 to 100.
     """
+
+    #parameters
     k = 0.5
+    diff_threshold = 100
+
+    #logic
     target = setpoints.co2_ppm
     co2_ppm_backup = readings.co2_ppm_backup
     co2_ppm_primary = readings.co2_ppm_primary
     diff = co2_ppm_backup - co2_ppm_primary
     reading = 0
     u = 0
-    if (abs(diff) > 100):
+    if (abs(diff) > diff_threshold):
         reading = co2_ppm_backup
     else:
         reading = 0.5 * (co2_ppm_backup + co2_ppm_primary)
