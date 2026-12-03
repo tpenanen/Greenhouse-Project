@@ -8,7 +8,7 @@ def control_co2(readings, setpoints, dt, state) -> float:
     prev_k30 = state.get("co2_prev_k30", None)
     same_count = state.get("co2_k30_same_count", 0)
 
-    if prev_k30 is not None and abs(k30 - prev_k30) < 1e-6:
+    if prev_k30 is not None and abs(k30 - prev_k30) < 1:
         same_count += 1
     else:
         same_count = 0
@@ -29,14 +29,9 @@ def control_co2(readings, setpoints, dt, state) -> float:
         reading = 0.5 * (k30 + scd41)
         max_valve = 25.0
 
-    if setpoints.is_daytime:
-        target = float(setpoints.co2_ppm)
-        kp = 0.25
-        upper_cutoff = 960.0
-    else:
-        target = min(float(setpoints.co2_ppm), 835.0)
-        kp = 0.15
-        upper_cutoff = 855.0
+    target = min(float(setpoints.co2_ppm), 870.0)
+    kp = 0.3
+    upper_cutoff = 890.0
 
     if reading >= upper_cutoff:
         u = 0.0
