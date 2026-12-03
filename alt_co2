@@ -1,0 +1,47 @@
+from .helpers import _clamp
+
+
+def control_co2(readings, setpoints, dt, state) -> float:
+    k30 = float(readings.co2_ppm_primary)
+    scd41 = float(readings.co2_ppm_backup)
+
+    prev_k30 = state.get("co2_prev_k30", None)
+    same_count = state.get("co2_k30_same_count", 0)
+
+    if prev_k30 is not None and abs(k30 - prev_k30) < 1e-6:
+        same_count += 1
+    else:
+        same_count = 0
+
+    sudden_jump = prev_k30 is not None and abs(k30 - prev_k30) > 130.0
+    k30_frozen = (same_count >= 1) or sudden_jump
+
+    state["co2_prev_k30"] = k30
+    state["co2_k30_same_count"] = same_count
+
+    if k30_frozen:
+        reading = scd41
+        max_valve = 15.0
+    elif abs(k30 - scd41) > 75.0:
+        reading = k30
+        max_valve = 25.0
+    else:
+        reading = 0.5 * (k30 + scd41)
+        max_valve = 25.0
+
+    if setpoints.is_daytime:
+        target = float(setpoints.co2_ppm)
+        kp = 0.25
+        upper_cutoff = 960.0
+    else:
+        target = min(float(setpoints.co2_ppm), 835.0)
+        kp = 0.15
+        upper_cutoff = 855.0
+
+    if reading >= upper_cutoff:
+        u = 0.0
+    else:
+        error = target - reading
+        u = kp * max(0.0, error)
+
+    return float(_clamp(u, 0.0, max_valve))
