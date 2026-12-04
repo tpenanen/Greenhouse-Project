@@ -1,342 +1,273 @@
-"""analyze_mission.py - per-sol analysis of Martian greenhouse missions.
-
-Run from the sandbox folder:
-
-    python analyze_mission.py              # fly the missions, then analyze
-    python analyze_mission.py --skip-run   # reuse saved mission_log_<seed>.csv
-
-Outputs: mission_log_<seed>.csv, per_sol_metrics.csv, and four PNG plots.
-
-Log columns used (from mission_log_<seed>.csv):
-    time_s, interval_start_s, interval_end_s, sol, t_in_c, co2_ppm,
-    co2_k30_reading, co2_scd41_reading, heater_pct, electrical_w,
-    dust_storm_active, co2_freeze_active, scd41_drift_active
-"""
+from martian_greenhouse_sim.constants import M4_SENSOR_FAULTS, SOL_SECONDS
+from martian_greenhouse_sim.simulation import (
+    load_student_controller,
+    load_student_hardware,
+    run_simulation,
+)
 
 import math
-import os
-import sys
-
-import matplotlib
-
-matplotlib.use("Agg")  # save figures without opening windows
 import matplotlib.pyplot as plt
 import pandas as pd
 
-try:
-    from martian_greenhouse_sim.constants import SOL_SECONDS
-except ImportError:  # lets --skip-run work outside the sandbox folder
-    SOL_SECONDS = 88775
-
-# ---------------------------------------------------------------- CONFIG
-SEEDS = (42, 7, 1234)
+SEEDS = [42, 7, 1234, 67]
 DAYS = 30
-PLOT_SEED = 42  # mission used for the single-mission plots
-
-DAY_SETPOINT_C = 23.0
-NIGHT_SETPOINT_C = 18.0
-TEMP_BAND_C = 2.0
-CO2_LOW_PPM = 800
-CO2_HIGH_PPM = 1000
-JOULES_PER_KWH = 3_600_000
-
-# ASSUMED attribute names on the object returned by run_simulation().
-# Check with print(dir(result)) and fix any that come back as nan.
-HEADLINE_ATTRS = {
-    "mean_temp_error_c": "mean_temp_error",
-    "pct_co2_in_band": "co2_in_band_pct",
-    "sols_survived": "sols_survived",
-    "launch_mass_kg": "launch_mass_kg",
-}
-
-METRIC_COLUMNS = [
-    "seed", "sol", "mean_temp_error_c", "pct_temp_in_band", "pct_co2_in_band",
-    "energy_kwh", "storm", "k30_frozen_min", "scd41_drift_min",
-]
+PLOT_SEED = 42  # Seed used for plots
+DAY_SETPOINT = 23           
+NIGHT_SETPOINT = 18         
+TEMP_BAND = 2               
+CO2_LOW = 800               
+CO2_HIGH = 1000             
 
 
-# ------------------------------------------------------------- FUNCTIONS
+# ---------------------FUNCTIONS---------------------------------
 def setpoint_c(time_s):
-    """Return the temperature setpoint (deg C) at a mission time.
+    """returns the setpoint at the time depending on if it is day or night"""
 
-    Uses the simulator's day rule: it is day when
-    sin(2*pi*t/SOL_SECONDS - pi/2) > 0. Day is 23 C and night is 18 C.
-
-    Args:
-        time_s: Time since mission start, in seconds.
-
-    Returns:
-        23.0 during the day, 18.0 at night.
-    """
-    is_day = math.sin(2 * math.pi * time_s / SOL_SECONDS - math.pi / 2) > 0
-    return DAY_SETPOINT_C if is_day else NIGHT_SETPOINT_C
+    if math.sin(2 * math.pi * time_s / SOL_SECONDS - math.pi / 2) > 0:
+        return DAY_SETPOINT
+    else:
+        return NIGHT_SETPOINT
 
 
 def find_windows(flags, times):
-    """Return (start, end) times for every run of True values.
-
-    A run's end is the time of its last True row. A run still active at the
-    final row is closed at the final time.
-
-    Args:
-        flags: Sequence of booleans, one per log row.
-        times: Sequence of times in seconds, same length as flags.
-
-    Returns:
-        List of (start_time, end_time) tuples in time order.
-    """
+    """returns the start and endpoint of every true value"""
     windows = []
-    start = None
-    for flag, time_s in zip(flags, times):
-        if flag and start is None:
-            start = time_s  # a window opens
-        elif not flag and start is not None:
-            windows.append((start, previous))  # a window closes
+    start = None  
+    for i in range(len(flags)):
+        if flags[i] == True and start is None:
+            start = times[i]  
+        elif flags[i] == False and start is not None:
+            windows.append((start, times[i - 1]))  
             start = None
-        previous = time_s
-    if start is not None:  # still open at the last row
-        windows.append((start, previous))
+
+    if start is not None:
+        windows.append((start, times[-1]))
     return windows
 
-
-def interval_seconds(rows):
-    """Return each row's interval length in seconds (end minus start)."""
-    return rows["interval_end_s"] - rows["interval_start_s"]
-
-
+"""Returns a summary of statistics for the missions"""
 def summarize_sol(rows):
-    """Compute the per-sol metrics for one complete sol of one mission.
+    
+    times = list(rows["time_s"])
+    starts = list(rows["interval_start_s"])
+    ends = list(rows["interval_end_s"])
+    temps = list(rows["t_in_c"])
+    co2 = list(rows["co2_ppm"])
+    power = list(rows["electrical_w"])
+    storm_flags = list(rows["dust_storm_active"])
+    k30_flags = list(rows["co2_freeze_active"])
+    scd41_flags = list(rows["scd41_drift_active"])
 
-    Args:
-        rows: DataFrame slice holding every log row of the sol.
+    error_total = 0
+    temp_ok_count = 0
+    co2_ok_count = 0
+    energy_joules = 0
+    k30_seconds = 0
+    scd41_seconds = 0
+    storm = False
 
-    Returns:
-        Dict with mean_temp_error_c, pct_temp_in_band, pct_co2_in_band,
-        energy_kwh, storm, k30_frozen_min, and scd41_drift_min.
-    """
-    dt = interval_seconds(rows)
-    setpoints = rows["time_s"].apply(setpoint_c)
-    temp_error = (rows["t_in_c"] - setpoints).abs()
-    co2_ok = rows["co2_ppm"].between(CO2_LOW_PPM, CO2_HIGH_PPM)
-    return {
-        "mean_temp_error_c": temp_error.mean(),
-        "pct_temp_in_band": 100 * (temp_error <= TEMP_BAND_C).mean(),
-        "pct_co2_in_band": 100 * co2_ok.mean(),
-        "energy_kwh": (rows["electrical_w"] * dt).sum() / JOULES_PER_KWH,
-        "storm": bool(rows["dust_storm_active"].any()),
-        "k30_frozen_min": (rows["co2_freeze_active"] * dt).sum() / 60,
-        "scd41_drift_min": (rows["scd41_drift_active"] * dt).sum() / 60,
+    for i in range(len(times)):
+        interval = ends[i] - starts[i] 
+
+        
+        error = abs(temps[i] - setpoint_c(times[i]))
+        error_total = error_total + error
+        if error <= TEMP_BAND:
+            temp_ok_count = temp_ok_count + 1
+
+        
+        if co2[i] >= CO2_LOW and co2[i] <= CO2_HIGH:
+            co2_ok_count = co2_ok_count + 1
+
+        
+        energy_joules = energy_joules + power[i] * interval
+
+        
+        if k30_flags[i] == True:
+            k30_seconds = k30_seconds + interval
+        if scd41_flags[i] == True:
+            scd41_seconds = scd41_seconds + interval
+        if storm_flags[i] == True:
+            storm = True
+
+    n = len(times)
+    metrics = {
+        "mean_temp_error_c": error_total / n,
+        "pct_temp_in_band": 100 * temp_ok_count / n,
+        "pct_co2_in_band": 100 * co2_ok_count / n,
+        "energy_kwh": energy_joules / 3600000,  
+        "storm": storm,
+        "k30_frozen_min": k30_seconds / 60,
+        "scd41_drift_min": scd41_seconds / 60,
     }
+    return metrics
 
 
-def is_complete(rows):
-    """Return True if a sol's rows cover (nearly) a full sol of time."""
-    return interval_seconds(rows).sum() >= 0.99 * SOL_SECONDS
+    
+
+"""Returns each log seperatly"""
+def load_logs():
+    
+    logs = {}
+    for seed in SEEDS:
+        logs[seed] = pd.read_csv("mission_log_" + str(seed) + ".csv")
+    return logs
+
+"""Combines the metrics into a dataframe and writes them into a csv file"""
+def build_metrics(logs):
+    
+    records = []
+    for seed in logs:
+        log = logs[seed]
+        for sol in range(DAYS):
+            rows = log[(log["sol"] >= sol) & (log["sol"] < sol + 1)]
+            if len(rows) == 0:
+                continue
+
+            covered = rows["interval_end_s"].max() - rows["interval_start_s"].min()
+            if covered < 0.99 * SOL_SECONDS:
+                continue
+
+            record = summarize_sol(rows)
+            record["seed"] = seed
+            record["sol"] = sol
+            records.append(record)
+
+    columns = ["seed", "sol", "mean_temp_error_c", "pct_temp_in_band",
+               "pct_co2_in_band", "energy_kwh", "storm", "k30_frozen_min",
+               "scd41_drift_min"]
+    metrics = pd.DataFrame(records, columns=columns)
+    metrics.to_csv("per_sol_metrics.csv", index=False)
+    return metrics
 
 
-# --------------------------------------------------------------- MISSIONS
-def run_missions():
-    """Fly every seed with the Milestone 4 faults and save each log.
+# ------------------------PLOTS---------------------------------
+"""Shades Columns."""
+def shade(log, flag_column, color):
+    
+    windows = find_windows(list(log[flag_column]), list(log["time_s"]))
+    for start, end in windows:
+        plt.axvspan(start / SOL_SECONDS, end / SOL_SECONDS, color=color, alpha=0.3)
 
-    Returns:
-        Dict mapping seed to the run_simulation result object.
-    """
+"""Interior temperature vs. sol including dust storm and setpoints."""
+def plot_temperature(log, seed):
+    
+    setpoints = []
+    for t in log["time_s"]:
+        setpoints.append(setpoint_c(t))
+    upper = [s + TEMP_BAND for s in setpoints]
+    lower = [s - TEMP_BAND for s in setpoints]
+
+    plt.figure(figsize=(10, 4))
+    plt.plot(log["sol"], log["t_in_c"], label="Indoor temperature")
+    plt.plot(log["sol"], setpoints, "k", label="Setpoint")
+    plt.plot(log["sol"], upper, "g--", label="±2 °C band")
+    plt.plot(log["sol"], lower, "g--")
+    shade(log, "dust_storm_active", "brown")
+    plt.title("Interior Temperature Vs. Sols for Seed " + str(seed) + " (brown region = dust storm)")
+    plt.xlabel("Time (Sol)")
+    plt.ylabel("Temperature (°C)")
+    plt.legend()
+    plt.tight_layout() 
+    plt.savefig("plot_temperature.png")
+    plt.close()
+
+"""Actual co2, both sensor readings and fault indicators."""
+def plot_co2(log, seed):
+    
+    plt.figure(figsize=(10, 4))
+    plt.plot(log["sol"], log["co2_k30_reading"], label="K30 reading")
+    plt.plot(log["sol"], log["co2_scd41_reading"], label="SCD41 reading")
+    plt.plot(log["sol"], log["co2_ppm"], "k", label="Actual CO2")
+    shade(log, "co2_freeze_active", "blue")
+    shade(log, "scd41_drift_active", "orange")
+    plt.title("CO2 Sensor Readings Vs. Sols for Seed " + str(seed) + " (blue region = K30 freeze, orange region = SCD41 drift)")
+    plt.xlabel("Time (Sol)")
+    plt.ylabel("CO2 (ppm)")
+    plt.legend()
+    plt.tight_layout() 
+    plt.savefig("plot_co2.png")
+    plt.close()
+
+"""Heater output throughout the mission."""
+def plot_effort(log, seed):
+
+    plt.figure(figsize=(10, 4))
+    plt.plot(log["sol"], log["heater_pct"], label="Heater command")
+    shade(log, "dust_storm_active", "brown")
+    plt.title("Heater Effort Vs. Sols for Seed " + str(seed) + " (brown region = dust storm)")
+    plt.xlabel("Time (Sol)")
+    plt.ylabel("Heater command (%)")
+    plt.legend()
+    plt.tight_layout() 
+    plt.savefig("plot_effort.png")
+    plt.close()
+
+"""Per sol comparison for temp."""
+def plot_comparison(metrics):
+    
+    plt.figure(figsize=(8, 4))
+    for seed in metrics["seed"].unique():
+        mine = metrics[metrics["seed"] == seed]
+        plt.plot(mine["sol"], mine["pct_temp_in_band"], label="Seed " + str(seed))
+    plt.title("Per-Sol Temperature Accuracy for Each Mission")
+    plt.xlabel("Time (Sol)")
+    plt.ylabel("Time within ±2 °C of setpoint (%)")
+    plt.legend()
+    plt.tight_layout() 
+    plt.savefig("plot_comparison.png")
+    plt.close()
+
+
+# -----------------------SCOREBOARD--------------------------------
+"""Print one line per mission and the worst value of each metric."""
+def print_scoreboard(metrics):
+    print("\nSCOREBOARD (averaged over all sols, from the mission logs)")
+    temp_errors = []
+    co2_percents = []
+    energies = []
+    for seed in metrics["seed"].unique():
+        mine = metrics[metrics["seed"] == seed]
+        temp_error = mine["mean_temp_error_c"].mean()
+        co2_percent = mine["pct_co2_in_band"].mean()
+        energy = mine["energy_kwh"].mean()
+        temp_errors.append(temp_error)
+        co2_percents.append(co2_percent)
+        energies.append(energy)
+        print("Seed", seed, "| temp error:", round(temp_error, 2), "C",
+              "| CO2 in band:", round(co2_percent, 1), "%",
+              "| energy per sol:", round(energy, 1), "kWh")
+
+    print("WORST     | temp error:", round(max(temp_errors), 2), "C",
+          "| CO2 in band:", round(min(co2_percents), 1), "%",
+          "| energy per sol:", round(max(energies), 1), "kWh")
+
+
+def main():
     from martian_greenhouse_sim.constants import M4_SENSOR_FAULTS
     from martian_greenhouse_sim.simulation import (
         load_student_controller,
         load_student_hardware,
         run_simulation,
-    )
-
+        )
+    
     controller = load_student_controller(search_dirs=["."])
     hardware = load_student_hardware(search_dirs=["."])
-    results = {}
-    for seed in SEEDS:
-        result = run_simulation(
-            days=DAYS, seed=seed, controller_cls=controller,
-            hardware=hardware, log_records=True,
-            sensor_overrides=M4_SENSOR_FAULTS,
-        )
-        with open(f"mission_log_{seed}.csv", "w") as log_file:
-            log_file.write(result.to_csv())
-        results[seed] = result
-    return results
+    for seed in (42, 7, 1234, 67):
+        result = run_simulation(days=30, seed=seed, controller_cls=controller,
+                                hardware=hardware, log_records=True,
+                                sensor_overrides=M4_SENSOR_FAULTS)
+        with open(f"mission_log_{seed}.csv", "w") as f:
+            f.write(result.to_csv())
 
 
-def load_logs():
-    """Load saved mission logs into a dict of DataFrames keyed by seed.
-
-    Seeds whose log file is missing are skipped with a warning.
-    """
-    logs = {}
-    for seed in SEEDS:
-        path = f"mission_log_{seed}.csv"
-        if os.path.exists(path):
-            logs[seed] = pd.read_csv(path)
-        else:
-            print(f"Warning: {path} not found, skipping seed {seed}")
-    return logs
-
-
-def build_metrics(logs):
-    """Compute per-sol metrics for every mission and save the CSV.
-
-    Args:
-        logs: Dict mapping seed to its mission-log DataFrame.
-
-    Returns:
-        DataFrame with one row per complete sol of each mission.
-    """
-    records = []
-    for seed, log in logs.items():
-        sol_number = log["sol"].astype(int)  # whole sol each row belongs to
-        for sol in sorted(sol_number.unique()):
-            rows = log[sol_number == sol]
-            if not is_complete(rows):
-                continue  # skip a trailing partial sol
-            record = {"seed": seed, "sol": int(sol)}
-            record.update(summarize_sol(rows))
-            records.append(record)
-    metrics = pd.DataFrame(records, columns=METRIC_COLUMNS)
-    metrics.to_csv("per_sol_metrics.csv", index=False)
-    return metrics
-
-
-# ------------------------------------------------------------------ PLOTS
-def shade_windows(ax, log, flag_col, color, label):
-    """Shade every True run of flag_col on ax (x axis in sols)."""
-    windows = find_windows(log[flag_col], log["time_s"])
-    for i, (start, end) in enumerate(windows):
-        ax.axvspan(start / SOL_SECONDS, end / SOL_SECONDS, color=color,
-                   alpha=0.2, label=label if i == 0 else None)
-
-
-def plot_temperature(log, seed):
-    """Plot indoor temperature, setpoints, +/-2 C band, and storm window."""
-    setpoints = log["time_s"].apply(setpoint_c)
-    fig, ax = plt.subplots(figsize=(11, 4.5))
-    ax.fill_between(log["sol"], setpoints - TEMP_BAND_C,
-                    setpoints + TEMP_BAND_C, color="tab:green", alpha=0.2,
-                    label="±2 °C band")
-    ax.plot(log["sol"], log["t_in_c"], lw=0.6, label="Indoor temperature")
-    ax.plot(log["sol"], setpoints, "k--", lw=0.8,
-            label="Setpoint (23 °C day / 18 °C night)")
-    shade_windows(ax, log, "dust_storm_active", "tab:brown", "Dust storm")
-    ax.set(title=f"Temperature Tracking (Seed {seed})",
-           xlabel="Time (sol)", ylabel="Temperature (°C)")
-    ax.legend(loc="lower right", fontsize=8)
-    fig.tight_layout()
-    fig.savefig("plot_temperature.png", dpi=150)
-    plt.close(fig)
-
-
-def plot_co2(log, seed):
-    """Plot actual CO2 and both sensor readings with fault windows."""
-    fig, ax = plt.subplots(figsize=(11, 4.5))
-    ax.plot(log["sol"], log["co2_k30_reading"], lw=0.6, alpha=0.7,
-            label="K30 reading")
-    ax.plot(log["sol"], log["co2_scd41_reading"], lw=0.6, alpha=0.7,
-            label="SCD41 reading")
-    ax.plot(log["sol"], log["co2_ppm"], "k", lw=0.9, label="Actual CO2")
-    shade_windows(ax, log, "co2_freeze_active", "tab:blue", "K30 freeze")
-    shade_windows(ax, log, "scd41_drift_active", "tab:orange", "SCD41 drift")
-    ax.set(title=f"CO2 Sensors vs Actual CO2 (Seed {seed})",
-           xlabel="Time (sol)", ylabel="CO2 concentration (ppm)")
-    ax.legend(loc="upper right", fontsize=8)
-    fig.tight_layout()
-    fig.savefig("plot_co2.png", dpi=150)
-    plt.close(fig)
-
-
-def plot_effort(log, seed):
-    """Plot the heater command over the mission."""
-    fig, ax = plt.subplots(figsize=(11, 4))
-    ax.plot(log["sol"], log["heater_pct"], lw=0.6, label="Heater command")
-    shade_windows(ax, log, "dust_storm_active", "tab:brown", "Dust storm")
-    ax.set(title=f"Heater Effort (Seed {seed})",
-           xlabel="Time (sol)", ylabel="Heater command (%)")
-    ax.legend(loc="upper right", fontsize=8)
-    fig.tight_layout()
-    fig.savefig("plot_effort.png", dpi=150)
-    plt.close(fig)
-
-
-def plot_comparison(metrics, column="pct_temp_in_band",
-                    ylabel="Time within ±2 °C of setpoint (%)"):
-    """Plot one per-sol metric against sol, one line per mission."""
-    fig, ax = plt.subplots(figsize=(8, 4.5))
-    for seed, group in metrics.groupby("seed"):
-        ax.plot(group["sol"], group[column], marker="o", ms=3,
-                label=f"Seed {seed}")
-    ax.set(title="Per-Sol Temperature Performance by Mission",
-           xlabel="Sol", ylabel=ylabel)
-    ax.legend()
-    fig.tight_layout()
-    fig.savefig("plot_comparison.png", dpi=150)
-    plt.close(fig)
-
-
-# -------------------------------------------------------------- SCOREBOARD
-def headline_from_result(result, seed, metrics):
-    """Get headline numbers from result, with log-derived fallbacks.
-
-    Args:
-        result: run_simulation result, or None when logs were reloaded.
-        seed: Mission seed.
-        metrics: Per-sol metrics DataFrame (log-derived).
-
-    Returns:
-        Dict with keys from HEADLINE_ATTRS plus two log-derived values.
-    """
-    out = {}
-    for label, attr in HEADLINE_ATTRS.items():
-        out[label] = getattr(result, attr, float("nan")) if result else float("nan")
-    mine = metrics[metrics["seed"] == seed]
-    out["log_mean_temp_error_c"] = mine["mean_temp_error_c"].mean()
-    out["log_pct_co2_in_band"] = mine["pct_co2_in_band"].mean()
-    return out
-
-
-def print_scoreboard(results, metrics):
-    """Print one line per mission and a worst-case line across missions."""
-    rows = []
-    print("\nSCOREBOARD (result = simulator headline, log = from mission logs)")
-    for seed in sorted(metrics["seed"].unique()):
-        res = results.get(seed) if results else None
-        h = headline_from_result(res, seed, metrics)
-        rows.append(h)
-        print(f"seed {seed:>5} | result: temp err {h['mean_temp_error_c']:.2f} C, "
-              f"CO2 in band {h['pct_co2_in_band']:.1f}%, "
-              f"sols {h['sols_survived']}, mass {h['launch_mass_kg']} kg | "
-              f"log: temp err {h['log_mean_temp_error_c']:.2f} C, "
-              f"CO2 in band {h['log_pct_co2_in_band']:.1f}%")
-    table = pd.DataFrame(rows)
-    print(f"WORST      | temp err {table['mean_temp_error_c'].max():.2f} C, "
-          f"CO2 in band {table['pct_co2_in_band'].min():.1f}%, "
-          f"sols {table['sols_survived'].min()}, "
-          f"mass {table['launch_mass_kg'].max()} kg | "
-          f"log: temp err {table['log_mean_temp_error_c'].max():.2f} C, "
-          f"CO2 in band {table['log_pct_co2_in_band'].min():.1f}%")
-
-
-# -------------------------------------------------------------------- MAIN
-def main():
-    """Run (or reload) the missions, then write metrics, plots, scoreboard."""
-    if "--skip-run" in sys.argv:
-        results = {}
-    else:
-        results = run_missions()
     logs = load_logs()
-    if not logs:
-        sys.exit("No mission logs found.")
     metrics = build_metrics(logs)
-    plot_seed = PLOT_SEED if PLOT_SEED in logs else next(iter(logs))
-    plot_temperature(logs[plot_seed], plot_seed)
-    plot_co2(logs[plot_seed], plot_seed)
-    plot_effort(logs[plot_seed], plot_seed)
+
+    plot_temperature(logs[PLOT_SEED], PLOT_SEED)
+    plot_co2(logs[PLOT_SEED], PLOT_SEED)
+    plot_effort(logs[PLOT_SEED], PLOT_SEED)
     plot_comparison(metrics)
-    print_scoreboard(results, metrics)
+    print_scoreboard(metrics)
 
 
-if __name__ == "__main__":
-    main()
+main()
