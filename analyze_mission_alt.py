@@ -1,28 +1,35 @@
-from martian_greenhouse_sim.constants import M4_SENSOR_FAULTS, SOL_SECONDS
-from martian_greenhouse_sim.simulation import (
-    load_student_controller,
-    load_student_hardware,
-    run_simulation,
-)
-
 import math
 import matplotlib.pyplot as plt
 import pandas as pd
 
 SEEDS = [42, 7, 1234, 67]
 DAYS = 30
-PLOT_SEED = 42  # Seed used for plots
+PLOT_SEED = 42
 DAY_SETPOINT = 23           
 NIGHT_SETPOINT = 18         
 TEMP_BAND = 2               
 CO2_LOW = 800               
-CO2_HIGH = 1000             
+CO2_HIGH = 1000
+SOL_SECONDS = 88775.0
 
+from martian_greenhouse_sim.constants import M4_SENSOR_FAULTS
+from martian_greenhouse_sim.simulation import (
+    load_student_controller,
+    load_student_hardware,
+    run_simulation,
+)
 
-# ---------------------FUNCTIONS---------------------------------
+controller = load_student_controller(search_dirs=["."])
+hardware = load_student_hardware(search_dirs=["."])
+for seed in (42, 7, 1234, 67):
+    result = run_simulation(days=30, seed=seed, controller_cls=controller,
+                            hardware=hardware, log_records=True,
+                            sensor_overrides=M4_SENSOR_FAULTS)
+    with open(f"mission_log_{seed}.csv", "w") as f:
+        f.write(result.to_csv())
+
 def setpoint_c(time_s):
     """returns the setpoint at the time depending on if it is day or night"""
-
     if math.sin(2 * math.pi * time_s / SOL_SECONDS - math.pi / 2) > 0:
         return DAY_SETPOINT
     else:
@@ -44,9 +51,8 @@ def find_windows(flags, times):
         windows.append((start, times[-1]))
     return windows
 
-"""Returns a summary of statistics for the missions"""
 def summarize_sol(rows):
-    
+    """returns a summary of statistics for the missions"""
     times = list(rows["time_s"])
     starts = list(rows["interval_start_s"])
     ends = list(rows["interval_end_s"])
@@ -68,19 +74,15 @@ def summarize_sol(rows):
     for i in range(len(times)):
         interval = ends[i] - starts[i] 
 
-        
         error = abs(temps[i] - setpoint_c(times[i]))
         error_total = error_total + error
         if error <= TEMP_BAND:
             temp_ok_count = temp_ok_count + 1
-
         
         if co2[i] >= CO2_LOW and co2[i] <= CO2_HIGH:
             co2_ok_count = co2_ok_count + 1
-
         
         energy_joules = energy_joules + power[i] * interval
-
         
         if k30_flags[i] == True:
             k30_seconds = k30_seconds + interval
@@ -100,21 +102,17 @@ def summarize_sol(rows):
         "scd41_drift_min": scd41_seconds / 60,
     }
     return metrics
-
-
     
-
-"""Returns each log seperatly"""
 def load_logs():
-    
+    """returns each log"""
     logs = {}
     for seed in SEEDS:
         logs[seed] = pd.read_csv("mission_log_" + str(seed) + ".csv")
     return logs
 
-"""Combines the metrics into a dataframe and writes them into a csv file"""
+
 def build_metrics(logs):
-    
+    """combines the metrics into a dataframe and writes them to a csv file"""
     records = []
     for seed in logs:
         log = logs[seed]
@@ -139,18 +137,14 @@ def build_metrics(logs):
     metrics.to_csv("per_sol_metrics.csv", index=False)
     return metrics
 
-
-# ------------------------PLOTS---------------------------------
-"""Shades Columns."""
 def shade(log, flag_column, color):
-    
+    """shade for different columns"""
     windows = find_windows(list(log[flag_column]), list(log["time_s"]))
     for start, end in windows:
         plt.axvspan(start / SOL_SECONDS, end / SOL_SECONDS, color=color, alpha=0.3)
 
-"""Interior temperature vs. sol including dust storm and setpoints."""
 def plot_temperature(log, seed):
-    
+    """plot of interior temperature vs. sol including dust storm and setpoints"""
     setpoints = []
     for t in log["time_s"]:
         setpoints.append(setpoint_c(t))
@@ -160,20 +154,19 @@ def plot_temperature(log, seed):
     plt.figure(figsize=(10, 4))
     plt.plot(log["sol"], log["t_in_c"], label="Indoor temperature")
     plt.plot(log["sol"], setpoints, "k", label="Setpoint")
-    plt.plot(log["sol"], upper, "g--", label="±2 °C band")
+    plt.plot(log["sol"], upper, "g--", label="2 deg C band")
     plt.plot(log["sol"], lower, "g--")
     shade(log, "dust_storm_active", "brown")
-    plt.title("Interior Temperature Vs. Sols for Seed " + str(seed) + " (brown region = dust storm)")
-    plt.xlabel("Time (Sol)")
-    plt.ylabel("Temperature (°C)")
+    plt.title("Temperature Vs. Sols for Seed " + str(seed) + " (brown region = dust storm)")
+    plt.xlabel("Time (sols)")
+    plt.ylabel("Temperature (deg C)")
     plt.legend()
     plt.tight_layout() 
     plt.savefig("plot_temperature.png")
     plt.close()
 
-"""Actual co2, both sensor readings and fault indicators."""
 def plot_co2(log, seed):
-    
+    """actual co2, both sensor readings, and fault indicators"""
     plt.figure(figsize=(10, 4))
     plt.plot(log["sol"], log["co2_k30_reading"], label="K30 reading")
     plt.plot(log["sol"], log["co2_scd41_reading"], label="SCD41 reading")
@@ -181,47 +174,43 @@ def plot_co2(log, seed):
     shade(log, "co2_freeze_active", "blue")
     shade(log, "scd41_drift_active", "orange")
     plt.title("CO2 Sensor Readings Vs. Sols for Seed " + str(seed) + " (blue region = K30 freeze, orange region = SCD41 drift)")
-    plt.xlabel("Time (Sol)")
+    plt.xlabel("Time (sols)")
     plt.ylabel("CO2 (ppm)")
     plt.legend()
     plt.tight_layout() 
     plt.savefig("plot_co2.png")
     plt.close()
 
-"""Heater output throughout the mission."""
 def plot_effort(log, seed):
-
+    """heater output"""
     plt.figure(figsize=(10, 4))
     plt.plot(log["sol"], log["heater_pct"], label="Heater command")
     shade(log, "dust_storm_active", "brown")
-    plt.title("Heater Effort Vs. Sols for Seed " + str(seed) + " (brown region = dust storm)")
-    plt.xlabel("Time (Sol)")
-    plt.ylabel("Heater command (%)")
+    plt.title("Heater Output Vs. Sols for Seed " + str(seed) + " (brown region = dust storm)")
+    plt.xlabel("Time (sols)")
+    plt.ylabel("Heater output (%)")
     plt.legend()
     plt.tight_layout() 
     plt.savefig("plot_effort.png")
     plt.close()
 
-"""Per sol comparison for temp."""
 def plot_comparison(metrics):
-    
+    """per sol comparison for temp"""
     plt.figure(figsize=(8, 4))
     for seed in metrics["seed"].unique():
         mine = metrics[metrics["seed"] == seed]
         plt.plot(mine["sol"], mine["pct_temp_in_band"], label="Seed " + str(seed))
     plt.title("Per-Sol Temperature Accuracy for Each Mission")
-    plt.xlabel("Time (Sol)")
-    plt.ylabel("Time within ±2 °C of setpoint (%)")
+    plt.xlabel("Time (sols)")
+    plt.ylabel("Time within 2 deg C of setpoint (%)")
     plt.legend()
     plt.tight_layout() 
     plt.savefig("plot_comparison.png")
     plt.close()
 
-
-# -----------------------SCOREBOARD--------------------------------
-"""Print one line per mission and the worst value of each metric."""
 def print_scoreboard(metrics):
-    print("\nSCOREBOARD (averaged over all sols, from the mission logs)")
+    """prints one line per mission and the worst value of each metric"""
+    print("\nScoreboard (averaged over all sols, from the mission logs)")
     temp_errors = []
     co2_percents = []
     energies = []
@@ -233,35 +222,19 @@ def print_scoreboard(metrics):
         temp_errors.append(temp_error)
         co2_percents.append(co2_percent)
         energies.append(energy)
-        print("Seed", seed, "| temp error:", round(temp_error, 2), "C",
-              "| CO2 in band:", round(co2_percent, 1), "%",
-              "| energy per sol:", round(energy, 1), "kWh")
+        print("Seed", seed, " \t| temp error:", round(temp_error, 2), "C",
+              " | CO2 in band:", round(co2_percent, 1), "%",
+              " | energy per sol:", round(energy, 1), "kWh")
 
-    print("WORST     | temp error:", round(max(temp_errors), 2), "C",
-          "| CO2 in band:", round(min(co2_percents), 1), "%",
-          "| energy per sol:", round(max(energies), 1), "kWh")
+    print("WORST\t\t| temp error:", round(max(temp_errors), 2), "C",
+          " | CO2 in band:", round(min(co2_percents), 1), "%",
+          " | energy per sol:", round(max(energies), 1), "kWh")
 
+logs = load_logs()
+metrics = build_metrics(logs)
 
-def main():
-    
-    controller = load_student_controller(search_dirs=["."])
-    hardware = load_student_hardware(search_dirs=["."])
-    for seed in (42, 7, 1234, 67):
-        result = run_simulation(days=30, seed=seed, controller_cls=controller,
-                                hardware=hardware, log_records=True,
-                                sensor_overrides=M4_SENSOR_FAULTS)
-        with open(f"mission_log_{seed}.csv", "w") as f:
-            f.write(result.to_csv())
-
-
-    logs = load_logs()
-    metrics = build_metrics(logs)
-
-    plot_temperature(logs[PLOT_SEED], PLOT_SEED)
-    plot_co2(logs[PLOT_SEED], PLOT_SEED)
-    plot_effort(logs[PLOT_SEED], PLOT_SEED)
-    plot_comparison(metrics)
-    print_scoreboard(metrics)
-
-
-main()
+plot_temperature(logs[PLOT_SEED], PLOT_SEED)
+plot_co2(logs[PLOT_SEED], PLOT_SEED)
+plot_effort(logs[PLOT_SEED], PLOT_SEED)
+plot_comparison(metrics)
+print_scoreboard(metrics)
