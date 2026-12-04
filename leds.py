@@ -29,11 +29,17 @@ def control_leds(readings, setpoints, dt, state) -> float:
     float
         LED intensity percent, from 0 to 100.
     """
+
+    #parameters
+    light_target = 100
+    active_output = 50
+
+    #logic
     u = 0
-    if (readings.par_umol_m2_s > 100):
+    if (readings.par_umol_m2_s > light_target):
         u = 0
     else:
-        u = 50
+        u = active_output
     # TODO: Replace this stub with your Milestone 3 LED design.
     # Your M3 flowchart is the specification. Keep each command in range
     # before you return it:
