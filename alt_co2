@@ -1,42 +1,80 @@
+"""CO2 valve control for the GHU-2 greenhouse (percent open, 0 to 100).
+
+Owner: Tanmay Penanen
+"""
+
 from .helpers import _clamp
 
-
 def control_co2(readings, setpoints, dt, state) -> float:
-    k30 = float(readings.co2_ppm_primary)
-    scd41 = float(readings.co2_ppm_backup)
+    """Return the CO2 valve opening for this tick, a number in [0, 100].
 
+    Parameters
+    ----------
+    readings : SensorReadings
+        temperature_c, rh_pct, co2_ppm_primary (K30), co2_ppm_backup (SCD41),
+        soil_vwc, par_umol_m2_s.
+    setpoints : Setpoints
+        temperature_c (day and night aware), co2_ppm, rh_pct, soil_vwc,
+        is_daytime.
+    dt : float
+        The length of this tick in seconds (60 by default).
+    state : dict
+        A plain dictionary you may use to remember values between ticks.
+        All four actuator files share this one dictionary, so start every
+        key you use with this file's name (for example, state["co2_total"]).
+        Two files that both write state["total"] overwrite each other.    
+    
+    Returns
+    -------
+    float
+        CO2 valve opening percent, from 0 to 100.
+    """
+
+    #parameters
+    kp = 0.3
+
+    #getting sensor measurements and state readings
+    k30 = readings.co2_ppm_primary
+    scd41 = readings.co2_ppm_backup
     prev_k30 = state.get("co2_prev_k30", None)
     same_count = state.get("co2_k30_same_count", 0)
+    target = setpoints.co2_ppm
 
-    if prev_k30 is not None and abs(k30 - prev_k30) < 1:
+    #logic
+    if (prev_k30 is not None and k30 == prev_k30):
         same_count += 1
     else:
         same_count = 0
 
-    sudden_jump = prev_k30 is not None and abs(k30 - prev_k30) > 130.0
-    k30_frozen = (same_count >= 1) or sudden_jump
+    k30_jump_occurred = False
+    if (prev_k30 is not None and abs(k30 - prev_k30) > 130):
+        k30_jump_occurred = True
+    k30_frozen = False
+    if (same_count >= 1 or k30_jump_occurred):
+        k30_frozen = True
 
     state["co2_prev_k30"] = k30
     state["co2_k30_same_count"] = same_count
 
-    if k30_frozen:
+    if (k30_frozen):
         reading = scd41
-        max_valve = 15.0
-    elif abs(k30 - scd41) > 75.0:
+        max_valve = 15
+    elif (abs(k30 - scd41) > 75):
         reading = k30
-        max_valve = 25.0
+        max_valve = 25
     else:
         reading = 0.5 * (k30 + scd41)
-        max_valve = 25.0
+        max_valve = 25
 
-    target = min(float(setpoints.co2_ppm), 870.0)
-    kp = 0.3
-    upper_cutoff = 890.0
-
-    if reading >= upper_cutoff:
+    if (reading >= target):
         u = 0.0
     else:
         error = target - reading
         u = kp * max(0.0, error)
-
-    return float(_clamp(u, 0.0, max_valve))
+    u = max(0, min(max_valve, u))
+    # TODO: Replace this stub with your Milestone 3 CO2 design.
+    # Your M3 flowchart is the specification, including your CO2 sensor-trust
+    # rule. Keep each command in range before you return it:
+    #   1. At the top of this file, add "from .helpers import _clamp".
+    #   2. Return "_clamp(u, 0.0, 100.0)", where u is your command.
+    return _clamp(u, 0.0, 100.0)
