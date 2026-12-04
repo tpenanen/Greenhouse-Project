@@ -243,12 +243,6 @@ def print_scoreboard(metrics):
 
 
 def main():
-    from martian_greenhouse_sim.constants import M4_SENSOR_FAULTS
-    from martian_greenhouse_sim.simulation import (
-        load_student_controller,
-        load_student_hardware,
-        run_simulation,
-        )
     
     controller = load_student_controller(search_dirs=["."])
     hardware = load_student_hardware(search_dirs=["."])
