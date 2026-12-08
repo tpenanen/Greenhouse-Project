@@ -32,7 +32,7 @@ def control_heater(readings, setpoints, dt, state) -> float:
         Heater power percent, from 0 to 100.
     """
     Kp = 12.0
-    Ki = 0.0015
+    Ki = 0.003
 
     error = setpoints.temperature_c - readings.temperature_c
 
